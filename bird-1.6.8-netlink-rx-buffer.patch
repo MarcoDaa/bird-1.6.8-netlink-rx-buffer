@@ -1,0 +1,177 @@
+--- a/doc/bird.sgml
++++ b/doc/bird.sgml
+@@ -2587,6 +2587,19 @@
+ 	or per-route metric can be set using <cf/krt_metric/ attribute. Default:
+ 	0 (undefined).
+ 
++	<tag><label id="krt-netlink-rx-buffer">netlink rx buffer <m/number/</tag> (Linux)
++	Set the receive buffer size, in bytes, of the asynchronous Netlink
++	socket used for route and interface notifications. The value is applied
++	with <cf/SO_RCVBUFFORCE/ and therefore requires the capability to override
++	the system receive-buffer limit. The default value (0) leaves the kernel
++	default unchanged. When several Kernel protocol instances are active, BIRD
++	uses the largest configured value for the shared asynchronous socket. The
++	accepted range is 0-67108864 bytes. A failed socket update is logged and
++	retried after a later configuration change. Clearing a previously applied
++	buffer override requires restarting BIRD. Increasing this value can reduce
++	lost Netlink notifications during large routing-table updates; it does not
++	change the configured kernel scan interval.
++
+ 	<tag><label id="krt-graceful-restart">graceful restart <m/switch/</tag>
+ 	Participate in graceful restart recovery. If this option is enabled and
+ 	a graceful restart recovery is active, the Kernel protocol will defer
+--- a/sysdep/config.h
++++ b/sysdep/config.h
+@@ -7,7 +7,7 @@
+ #define _BIRD_CONFIG_H_
+ 
+ /* BIRD version */
+-#define BIRD_VERSION "1.6.8"
++#define BIRD_VERSION "1.6.8-6project"
+ 
+ /* Include parameters determined by configure script */
+ #include "sysdep/autoconf.h"
+--- a/sysdep/linux/krt-sys.h
++++ b/sysdep/linux/krt-sys.h
+@@ -90,6 +90,7 @@
+ struct krt_params {
+   u32 table_id;				/* Kernel table ID we sync with */
+   u32 metric;				/* Kernel metric used for all routes */
++  uint netlink_rx_buffer;		/* Async Netlink RX socket buffer size */
+ };
+ 
+ struct krt_state {
+--- a/sysdep/linux/netlink.c
++++ b/sysdep/linux/netlink.c
+@@ -1499,6 +1499,8 @@
+ 
+ static sock *nl_async_sk;		/* BIRD socket for asynchronous notifications */
+ static byte *nl_async_rx_buffer;	/* Receive buffer */
++static uint nl_async_bufsize;		/* Kernel receive buffer size */
++static struct config *nl_last_config;	/* Config used for last buffer update */
+ 
+ static void
+ nl_async_msg(struct nlmsghdr *h)
+@@ -1635,6 +1637,52 @@
+     bug("Netlink: sk_open failed");
+ }
+ 
++static int
++nl_set_rcvbuf(int fd, uint val)
++{
++  if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &val, sizeof(val)) < 0)
++    {
++      log(L_WARN "KRT: Cannot set netlink rx buffer size to %u: %m", val);
++      return 0;
++    }
++
++  return 1;
++}
++
++static uint
++nl_cfg_rx_buffer_size(struct config *cfg)
++{
++  uint bufsize = 0;
++  struct proto_config *pc;
++
++  WALK_LIST(pc, cfg->protos)
++    if ((pc->protocol == &proto_unix_kernel) && !pc->disabled)
++      bufsize = MAX(bufsize, ((struct krt_config *) pc)->sys.netlink_rx_buffer);
++
++  return bufsize;
++}
++
++static void
++nl_update_async_bufsize(void)
++{
++  uint bufsize;
++
++  if (!nl_async_sk || (nl_last_config == config))
++    return;
++
++  bufsize = nl_cfg_rx_buffer_size(config);
++  if (bufsize && (bufsize != nl_async_bufsize))
++  {
++    if (nl_last_config)
++      log(L_INFO "KRT: Changing netlink rx buffer size to %u", bufsize);
++
++    if (nl_set_rcvbuf(nl_async_sk->fd, bufsize))
++      nl_async_bufsize = bufsize;
++  }
++
++  nl_last_config = config;
++}
++
+ 
+ /*
+  *	Interface to the UNIX krt module
+@@ -1663,6 +1711,7 @@
+ 
+   nl_open();
+   nl_open_async();
++  nl_update_async_bufsize();
+ 
+   return 1;
+ }
+@@ -1670,12 +1719,14 @@
+ void
+ krt_sys_shutdown(struct krt_proto *p)
+ {
++  nl_update_async_bufsize();
+   HASH_REMOVE2(nl_table_map, RTH, krt_pool, p);
+ }
+ 
+ int
+ krt_sys_reconfigure(struct krt_proto *p UNUSED, struct krt_config *n, struct krt_config *o)
+ {
++  nl_update_async_bufsize();
+   return (n->sys.table_id == o->sys.table_id) && (n->sys.metric == o->sys.metric);
+ }
+ 
+@@ -1684,6 +1735,7 @@
+ {
+   cf->sys.table_id = RT_TABLE_MAIN;
+   cf->sys.metric = 0;
++  cf->sys.netlink_rx_buffer = 0;
+ }
+ 
+ void
+@@ -1691,6 +1743,7 @@
+ {
+   d->sys.table_id = s->sys.table_id;
+   d->sys.metric = s->sys.metric;
++  d->sys.netlink_rx_buffer = s->sys.netlink_rx_buffer;
+ }
+ 
+ static const char *krt_metrics_names[KRT_METRICS_MAX] = {
+@@ -1753,4 +1806,4 @@
+ void
+ kif_sys_shutdown(struct kif_proto *p UNUSED)
+ {
+-}
+\ No newline at end of file
++}
+--- a/sysdep/linux/netlink.Y
++++ b/sysdep/linux/netlink.Y
+@@ -10,7 +10,8 @@
+ 
+ CF_DECLS
+ 
+-CF_KEYWORDS(KERNEL, TABLE, METRIC, KRT_PREFSRC, KRT_REALM, KRT_SCOPE, KRT_MTU, KRT_WINDOW,
++CF_KEYWORDS(KERNEL, TABLE, METRIC, NETLINK, RX, BUFFER,
++	    KRT_PREFSRC, KRT_REALM, KRT_SCOPE, KRT_MTU, KRT_WINDOW,
+ 	    KRT_RTT, KRT_RTTVAR, KRT_SSTRESH, KRT_CWND, KRT_ADVMSS, KRT_REORDERING,
+ 	    KRT_HOPLIMIT, KRT_INITCWND, KRT_RTO_MIN, KRT_INITRWND, KRT_QUICKACK,
+ 	    KRT_LOCK_MTU, KRT_LOCK_WINDOW, KRT_LOCK_RTT, KRT_LOCK_RTTVAR,
+@@ -24,6 +25,11 @@
+ kern_sys_item:
+    KERNEL TABLE expr { THIS_KRT->sys.table_id = $3; }
+  | METRIC expr { THIS_KRT->sys.metric = $2; }
++ | NETLINK RX BUFFER expr {
++      if (($4 < 0) || ($4 > 67108864))
++	cf_error("Netlink RX buffer must be in range 0-67108864 bytes");
++      THIS_KRT->sys.netlink_rx_buffer = $4;
++   }
+  ;
+ 
+ CF_ADDTO(dynamic_attr, KRT_PREFSRC	{ $$ = f_new_dynamic_attr(EAF_TYPE_IP_ADDRESS, T_IP, EA_KRT_PREFSRC); })
